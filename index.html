@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>视频预览工具</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { height:100vh; background:#090909; color:#eee; font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; overflow:hidden; }
+  #app { display:grid; grid-template-columns:minmax(260px,1fr) 8px minmax(240px,520px) 8px minmax(140px,260px); height:100vh; }
+  .panel { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  .head { height:46px; flex:0 0 46px; display:flex; align-items:center; padding:0 18px; font-weight:700; font-size:15px; color:#fff; }
+  .head-left { background:linear-gradient(90deg,#5b6df6,#a449d8); }
+  .head-mid { background:linear-gradient(90deg,#ee65e8,#ff4e70); }
+  .head-right { background:linear-gradient(90deg,#4f5fed,#8938c8); }
+  .resizer { background:#111; cursor:col-resize; position:relative; z-index:10; }
+  .resizer::after { content:""; position:absolute; top:0; bottom:0; left:3px; width:2px; background:rgba(255,255,255,.18); }
+  .resizer:hover, .resizer.dragging { background:#242424; }
+  .resizer:hover::after, .resizer.dragging::after { background:#ff4e70; }
+  body.dragging { user-select:none; cursor:col-resize; }
+  .left-body { flex:1; min-height:0; padding:14px; background:#f2f2f2; display:flex; flex-direction:column; gap:12px; }
+  textarea { flex:1; min-height:0; width:100%; resize:none; border:1px solid #c8c8c8; border-radius:6px; background:#fff; color:#111; padding:14px; font:13px/1.55 Consolas,"Microsoft YaHei",monospace; outline:none; box-shadow:inset 0 1px 3px rgba(0,0,0,.08); }
+  textarea:focus { border-color:#7667ff; box-shadow:0 0 0 2px rgba(118,103,255,.15); }
+  .btn-row { display:flex; gap:10px; align-items:center; }
+  .btn { height:38px; border:none; border-radius:6px; padding:0 18px; font-weight:700; cursor:pointer; }
+  .btn-main { background:#6c4ee4; color:#fff; }
+  .btn-main:hover { background:#7b5cf1; }
+  .btn-clear { background:#fff; color:#666; border:1px solid #ddd; }
+  .btn-clear:hover { color:#111; }
+  .player-wrap { flex:1; min-height:0; background:#000; display:flex; align-items:center; justify-content:center; position:relative; padding:0; overflow:hidden; }
+  .phone-stage { height:100%; aspect-ratio:9/16; max-width:100%; background:#000; display:flex; align-items:center; justify-content:center; position:relative; overflow:hidden; }
+  video { width:100%; height:100%; object-fit:contain; background:#000; outline:none; }
+  .empty { color:#777; text-align:center; line-height:1.8; font-size:14px; padding:20px; }
+  .open-link { position:absolute; right:14px; bottom:14px; background:rgba(0,0,0,.65); color:#fff; border:1px solid rgba(255,255,255,.25); border-radius:6px; padding:8px 12px; cursor:pointer; display:none; }
+  .open-link:hover { background:rgba(99,102,241,.9); }
+  .list { flex:1; min-height:0; overflow:auto; background:#181818; padding:10px 0; }
+  .item { display:flex; align-items:center; gap:10px; min-height:40px; padding:8px 12px; color:#d8d8d8; font-size:13px; cursor:pointer; border-left:3px solid transparent; }
+  .item:hover { background:#252525; }
+  .item.active { background:#343434; border-left-color:#7a5cff; }
+  .num { width:20px; height:20px; flex:0 0 20px; display:flex; align-items:center; justify-content:center; border-radius:50%; background:#303030; color:#aaa; font-size:11px; }
+  .item.active .num { background:#775cff; color:#fff; }
+  .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+</style>
+</head>
+<body>
+<div id="app">
+  <section class="panel">
+    <div class="head head-left">📝 输入内容</div>
+    <div class="left-body">
+      <textarea id="input" placeholder="粘贴样本内容，例如：&#10;[视频]：https://...&#10;[文本]：text: 无聊啦&#10;&#10;支持多条样本，工具会按每个 [视频] 真实生成列表。"></textarea>
+      <div class="btn-row">
+        <button class="btn btn-main" onclick="parseAll()">▶ 解析并播放</button>
+        <button class="btn btn-clear" onclick="clearAll()">🗑 清空</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="resizer" id="resizeLeft" title="拖动调整宽度"></div>
+
+  <section class="panel">
+    <div class="head head-mid">🎞 视频播放</div>
+    <div class="player-wrap">
+      <div class="phone-stage">
+        <div class="empty" id="empty">请先粘贴样本内容，然后点击「解析并播放」</div>
+        <video id="video" controls playsinline style="display:none"></video>
+      </div>
+      <button class="open-link" id="openBtn" onclick="openVideo()">新窗口打开</button>
+    </div>
+  </section>
+
+  <div class="resizer" id="resizeRight" title="拖动调整宽度"></div>
+
+  <section class="panel">
+    <div class="head head-right">视频列表</div>
+    <div class="list" id="list"></div>
+  </section>
+</div>
+
+<script>
+const STORAGE_KEY = 'video-preview-tool-input';
+const LAYOUT_KEY = 'video-preview-tool-layout';
+let batch = [];
+let idx = 0;
+
+function cleanUrl(url) {
+  return (url || '')
+    .trim()
+    .replace(/^['"“”‘’]+/, '')
+    .replace(/[,;，。)）\]}\s'"“”‘’]+$/, '');
+}
+
+function parse(block) {
+  const r = {};
+  const n = block.match(/(?:\[编号\]|编号)[：:]\s*(\d+)/);
+  if (n) r.no = Number(n[1]);
+
+  const v = block.match(/\[视频\][：:]\s*["“”‘’']?(https?:\/\/[^\s"“”‘’]+)/);
+  if (v) r.url = cleanUrl(v[1]);
+
+  const t = block.match(/\[文本\][：:]\s*(?:text\s*[:：]\s*)?([^\n\r]*)/);
+  if (t) r.text = t[1].trim();
+
+  const j = block.match(/\{[\s\S]*?"label"[\s\S]*?"reason"[\s\S]*?\}/);
+  if (j) {
+    try {
+      const o = JSON.parse(j[0]);
+      r.label = o.content?.label || o.label || '';
+      r.reason = o.content?.reason || o.reason || '';
+    } catch(e) {}
+  }
+  return r;
+}
+
+function stripWrapQuote(s) {
+  return String(s || '').trim().replace(/^["“”‘’']+/, '').replace(/["“”‘’']+$/, '').trim();
+}
+
+function extractRecords(raw) {
+  const records = [];
+  const lines = String(raw || '').split(/\r?\n/);
+  let pendingText = '';
+
+  lines.forEach(line => {
+    const s = stripWrapQuote(line);
+    if (!s || /^(?:\[编号\]|编号)[：:]\s*\d+\s*$/.test(s)) return;
+
+    const textMatch = s.match(/^\[文本\][：:]\s*(?:text\s*[:：]\s*)?(.*)$/);
+    if (textMatch) {
+      pendingText = stripWrapQuote(textMatch[1]);
+      return;
+    }
+
+    const videoMatch = s.match(/^\[视频\][：:]\s*["“”‘’']?(https?:\/\/[^\s"“”‘’]+)/);
+    if (videoMatch) {
+      records.push({
+        no: records.length + 1,
+        text: pendingText,
+        url: cleanUrl(videoMatch[1])
+      });
+      pendingText = '';
+      return;
+    }
+
+    if (pendingText && !/^\[/.test(s)) {
+      pendingText += ' ' + stripWrapQuote(s);
+    }
+  });
+
+  return records.filter(x => x.url);
+}
+
+function formatRecord(record, i) {
+  const lines = [`[编号]：${i + 1}`];
+  if (record.text) lines.push(`[文本]：text: ${record.text}`);
+  lines.push(`[视频]：${record.url}`);
+  return lines.join('\n');
+}
+
+function normalizeInputNumbering(raw) {
+  const records = extractRecords(raw);
+  if (!records.length) return raw;
+  return records.map(formatRecord).join('\n\n');
+}
+
+function splitBatch(raw) {
+  return extractRecords(raw);
+}
+
+function saveInput() {
+  localStorage.setItem(STORAGE_KEY, document.getElementById('input').value);
+}
+
+function restoreInput() {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved) {
+    document.getElementById('input').value = saved;
+    parseAll(false);
+  }
+}
+
+function parseAll(shouldSave = true) {
+  const input = document.getElementById('input');
+  const raw = normalizeInputNumbering(input.value);
+  input.value = raw;
+  if (shouldSave) saveInput();
+  batch = splitBatch(raw);
+  idx = 0;
+  renderList();
+  if (batch.length) show(0);
+  else showEmpty('未识别到视频，请检查是否包含 [视频]：https://...');
+}
+
+function renderList() {
+  const list = document.getElementById('list');
+  list.innerHTML = '';
+  batch.forEach((d, i) => {
+    const item = document.createElement('div');
+    item.className = 'item' + (i === idx ? ' active' : '');
+    const no = d.no || i + 1;
+    const name = d.text || d.label || '未命名视频';
+    item.innerHTML = `<span class="num">${no}</span><span class="name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>`;
+    item.onclick = () => show(i);
+    list.appendChild(item);
+  });
+}
+
+function show(i) {
+  idx = i;
+  const d = batch[idx];
+  renderList();
+  const video = document.getElementById('video');
+  document.getElementById('empty').style.display = 'none';
+  document.getElementById('openBtn').style.display = d?.url ? 'block' : 'none';
+  video.style.display = 'block';
+  video.onerror = () => {
+    const empty = document.getElementById('empty');
+    empty.innerHTML = '当前地址无法内嵌播放<br>请点击右下角「新窗口打开」';
+    empty.style.display = 'block';
+  };
+  video.src = d.url;
+  video.load();
+  video.play().catch(() => {});
+}
+
+function showEmpty(text) {
+  const video = document.getElementById('video');
+  video.pause();
+  video.removeAttribute('src');
+  video.style.display = 'none';
+  document.getElementById('openBtn').style.display = 'none';
+  const empty = document.getElementById('empty');
+  empty.textContent = text;
+  empty.style.display = 'block';
+}
+
+function openVideo() {
+  const d = batch[idx];
+  if (d?.url) window.open(d.url, '_blank');
+}
+
+function clearAll() {
+  document.getElementById('input').value = '';
+  localStorage.removeItem(STORAGE_KEY);
+  batch = [];
+  idx = 0;
+  renderList();
+  showEmpty('请先粘贴样本内容，然后点击「解析并播放」');
+}
+
+function saveLayout(left, mid, right) {
+  localStorage.setItem(LAYOUT_KEY, JSON.stringify({ left, mid, right }));
+}
+
+function getMaxVideoWidth() {
+  return Math.floor((window.innerHeight - 46) * 9 / 16);
+}
+
+function setLayout(left, mid, right) {
+  const videoWidth = getMaxVideoWidth();
+  const fixed = 16;
+  const total = window.innerWidth - fixed;
+  const sideTotal = Math.max(380, total - videoWidth);
+
+  left = Math.max(260, left);
+  right = Math.max(120, right);
+
+  if (left + right > sideTotal) {
+    const ratio = left / (left + right);
+    left = Math.max(260, Math.floor(sideTotal * ratio));
+    right = Math.max(120, sideTotal - left);
+  }
+
+  if (left + right < sideTotal) {
+    left = sideTotal - right;
+  }
+
+  document.getElementById('app').style.gridTemplateColumns = `${left}px 8px ${videoWidth}px 8px ${right}px`;
+  saveLayout(left, videoWidth, right);
+}
+
+function restoreLayout() {
+  const saved = localStorage.getItem(LAYOUT_KEY);
+  if (!saved) return;
+  try {
+    const { left, mid, right } = JSON.parse(saved);
+    if (left && mid && right) setLayout(left, mid, right);
+  } catch(e) {}
+}
+
+function initResizers() {
+  const app = document.getElementById('app');
+  const leftHandle = document.getElementById('resizeLeft');
+  const rightHandle = document.getElementById('resizeRight');
+  let active = null;
+
+  function widths() {
+    const cols = getComputedStyle(app).gridTemplateColumns.split(' ').map(x => parseFloat(x));
+    return { left: cols[0], mid: cols[2], right: cols[4] };
+  }
+
+  function start(which, e) {
+    active = { which, startX: e.clientX, ...widths() };
+    document.body.classList.add('dragging');
+    e.currentTarget.classList.add('dragging');
+    e.preventDefault();
+  }
+
+  function move(e) {
+    if (!active) return;
+    const dx = e.clientX - active.startX;
+    let { left, mid, right } = active;
+    const videoWidth = getMaxVideoWidth();
+    const total = window.innerWidth - 16;
+    const sideTotal = Math.max(380, total - videoWidth);
+
+    left = Math.max(260, Math.min(sideTotal - 120, active.left + dx));
+    right = sideTotal - left;
+
+    setLayout(left, videoWidth, right);
+  }
+
+  function end() {
+    active = null;
+    document.body.classList.remove('dragging');
+    leftHandle.classList.remove('dragging');
+    rightHandle.classList.remove('dragging');
+  }
+
+  leftHandle.addEventListener('mousedown', e => start('left', e));
+  rightHandle.addEventListener('mousedown', e => start('right', e));
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', end);
+}
+
+function prev() { if (batch.length) show((idx - 1 + batch.length) % batch.length); }
+function next() { if (batch.length) show((idx + 1) % batch.length); }
+function escapeHtml(s) { return String(s || '').replace(/[&<>"]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m])); }
+
+let inputTimer = null;
+document.getElementById('input').addEventListener('input', () => {
+  saveInput();
+  clearTimeout(inputTimer);
+  inputTimer = setTimeout(() => parseAll(), 300);
+});
+window.addEventListener('load', () => { restoreLayout(); restoreInput(); initResizers(); });
+window.addEventListener('resize', () => {
+  const cols = getComputedStyle(document.getElementById('app')).gridTemplateColumns.split(' ').map(x => parseFloat(x));
+  setLayout(cols[0], cols[2], cols[4]);
+});
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); parseAll(); }
+  if (e.key === 'ArrowLeft') prev();
+  if (e.key === 'ArrowRight') next();
+});
+</script>
+</body>
+</html>
